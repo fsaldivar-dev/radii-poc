@@ -1,0 +1,39 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.pytest_cache/
+.benchmarks/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# --- Django ---
+*.log
+db.sqlite3
+db.sqlite3-journal
+/backend/media/
+/backend/staticfiles/
+
+# --- Node / Vite ---
+node_modules/
+dist/
+.vite/
+*.local
+
+# --- Env files (NEVER commit) ---
+.env
+.env.local
+.env.*.local
+
+# --- IDE / OS ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# --- Build artifacts ---
+backend/.benchmarks/
+backend/radii_backend.egg-info/

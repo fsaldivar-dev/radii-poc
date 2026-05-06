@@ -1,0 +1,217 @@
+version: "3.9"
+
+# =========================================================
+# Radii POC - docker-compose base (REQ-0001)
+# Backend Django + DRF + Celery, Frontend React+Vite,
+# LLM via Ollama, Postgres + Redis. Locust opcional (perfil perf).
+# =========================================================
+
+x-backend-env: &backend-env
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-change-me}
+  DJANGO_DEBUG: ${DJANGO_DEBUG:-1}
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,web}
+  DJANGO_SETTINGS_MODULE: ${DJANGO_SETTINGS_MODULE:-radii.settings}
+  DATABASE_URL: ${DATABASE_URL:-postgres://radii:radii@postgres:5432/radii}
+  POSTGRES_DB: ${POSTGRES_DB:-radii}
+  POSTGRES_USER: ${POSTGRES_USER:-radii}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-radii}
+  POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/1}
+  CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/2}
+  OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
+  OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+  OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.1:8b}
+  OLLAMA_TIMEOUT: ${OLLAMA_TIMEOUT:-60}
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+
+services:
+
+  postgres:
+    image: postgres:16
+    container_name: radii_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-radii}
+      POSTGRES_USER: ${POSTGRES_USER:-radii}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-radii}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - radii_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-radii} -d ${POSTGRES_DB:-radii}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7
+    container_name: radii_redis
+    restart: unless-stopped
+    networks:
+      - radii_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: radii_ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - radii_net
+
+  web:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: radii_web
+    restart: unless-stopped
+    environment:
+      <<: *backend-env
+    volumes:
+      - ./backend:/app
+      - media_files:/app/media
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    networks:
+      - radii_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/')\" || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  worker_cpu:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: radii_worker_cpu
+    restart: unless-stopped
+    environment:
+      <<: *backend-env
+    command: celery -A radii worker -Q cpu_heavy -n worker_cpu@%h --concurrency=2 -l info
+    volumes:
+      - ./backend:/app
+      - media_files:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - radii_net
+
+  worker_llm:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: radii_worker_llm
+    restart: unless-stopped
+    environment:
+      <<: *backend-env
+    command: celery -A radii worker -Q io_llm -n worker_llm@%h --concurrency=4 -l info
+    volumes:
+      - ./backend:/app
+      - media_files:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - radii_net
+
+  worker_quick:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: radii_worker_quick
+    restart: unless-stopped
+    environment:
+      <<: *backend-env
+    command: celery -A radii worker -Q quick -n worker_quick@%h --concurrency=4 -l info
+    volumes:
+      - ./backend:/app
+      - media_files:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - radii_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: radii_frontend
+    restart: unless-stopped
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api}
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    depends_on:
+      - web
+    networks:
+      - radii_net
+
+  locust:
+    build:
+      context: ./backend/locust
+      dockerfile: Dockerfile
+    image: radii_locust:latest
+    container_name: radii_locust
+    profiles: ["perf"]
+    environment:
+      LOCUST_HOST: ${LOCUST_HOST:-http://web:8000}
+      PYTHONPATH: /mnt/locust/backend
+    volumes:
+      - ./backend/locust:/mnt/locust
+      - ./backend:/mnt/locust/backend:ro
+    ports:
+      - "${LOCUST_WEB_PORT:-8089}:8089"
+    command: -f /mnt/locust/locustfile.py --host=${LOCUST_HOST:-http://web:8000}
+    depends_on:
+      - web
+    networks:
+      - radii_net
+
+volumes:
+  pg_data:
+  ollama_models:
+  media_files:
+
+networks:
+  radii_net:
+    driver: bridge
